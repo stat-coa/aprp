@@ -72,8 +72,17 @@ class Api(AbstractApi):
                     extra=self.LOGGER_EXTRA
                 )
             return dic
+    # Add fallback plan: web crawler for Open Data API outages
+    def request(self, start_date=None, end_date=None, source=None, code=None, tc_type=None, provider= "open_data"):
+        if provider == "amis_web":
+            return self._request_from_amis_web(
+                start_date=start_date,
+                tc_type=tc_type,
+            )
 
-    def request(self, start_date=None, end_date=None, source=None, code=None, tc_type=None):
+        if provider != "open_data":
+            raise ValueError(f'Unsupported provider: {provider}')
+        
         url = self.API_URL
         if tc_type:
             url = '&'.join((url, self.Type_Filter % tc_type))

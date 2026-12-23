@@ -87,3 +87,27 @@ def direct_wholesale_02(start_date, end_date, *args, **kwargs):
             wholesale_api.load(response)
 
     return data
+
+
+@director
+def direct_wholesale_05_web(start_date, end_date, *args, **kwargs):
+    """ 爬蟲備案: Open Data API 失效 時啟用"""
+    # config_type=COG05 -> 蔬菜, type_id=1 -> 批發
+    data = DirectData('COG05', 1, LOGGER_TYPE_CODE)
+    print("開始確認農業批發市場...")
+
+    for model in MODELS:
+        wholesale_api = WholeSaleApi05(model=model, **data._asdict())
+        date_diff = end_date - start_date
+
+        for delta in range(date_diff.days + 1):
+            # tc_type=N04 -> 蔬菜
+            response = wholesale_api.request(
+                start_date=start_date + datetime.timedelta(days=delta),
+                end_date=start_date + datetime.timedelta(days=delta),
+                tc_type='N04',
+                provider= "amis_web"
+            )
+            wholesale_api.load(response)
+
+    return data

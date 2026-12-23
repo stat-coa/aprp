@@ -1,6 +1,9 @@
 import datetime
 import json
+import requests
 
+
+from bs4 import BeautifulSoup
 import pandas as pd
 
 from apps.dailytrans.models import DailyTran
@@ -253,3 +256,284 @@ class Api(AbstractApi):
             new_names = [code_to_name.get(c, "") for c in sorted_new_codes]
             mailed = mail_new_product_once_today(self.API_NAME, self.CONFIG.code, self.CONFIG.name, self.TYPE.id, self.TYPE.name, sorted_new_codes, new_names)
             self.LOGGER.info("mailed_today=%s codes=%s", mailed, sorted_new_codes, extra=self.LOGGER_EXTRA)
+
+    def _request_from_amis_web(self, start_date, tc_type):
+        """
+        有時開放資料集會出問題，所以使用爬蟲進行資料爬取
+        網址 https://amis.afa.gov.tw/veg/VegProdDayTransInfo.aspx 
+        該網頁只能"單筆日期查詢" -> 需用迴圈 方式進行 一天一天地查詢
+        """
+        url = settings.AMIS_WHOLESALE_URLS.get(tc_type)
+        if not url:
+            raise ValueError(f'Unsupported tc_type: {tc_type}')
+
+        query_date = date_transfer(sep='/', date=start_date, roc_format=True, zfill=True, )
+
+        # Prepare Request headers
+        user_agent = getattr(settings, 'USER_AGENT', '') or 'Mozilla/5.0'
+        session = requests.Session()
+        headers = {
+            'User-Agent': user_agent,
+            'Accept': 'text/html,application/xhtml+xml',
+        }
+
+
+        # Prepare Payload
+        # Get Cookie、VIEWSTATE fomr first request
+        page_response = session.get(url, headers=headers, timeout=(10, 30),)
+        soup = BeautifulSoup(page_response.text, 'html.parser')
+
+        # Hidden fields
+        payload = {
+            element['name']: element.get('value', '')
+            for element in soup.select('input[type="hidden"][name]')
+        }
+
+        if '__VIEWSTATE' not in payload:
+            print("AMIS page does not contain __VIEWSTATE'")
+            raise RuntimeError('AMIS page does not contain __VIEWSTATE')
+            
+        def form_value(name, default=''):
+            element = soup.find(attrs={'name': name})
+            return element.get('value', default) if element else default
+
+
+        # Get other parameters for payload
+        payload.update({
+            'ctl00$contentPlaceHolder$ucDateScope$rblDateScope': 'D',
+            'ctl00$contentPlaceHolder$ucSolarLunar$radlSolarLunar': 'S',
+            'ctl00$contentPlaceHolder$txtSTransDate': query_date,
+            'ctl00$contentPlaceHolder$txtETransDate': query_date,
+            'ctl00$contentPlaceHolder$txtMarket': form_value(
+                'ctl00$contentPlaceHolder$txtMarket',
+                '全部市場',
+            ),
+            'ctl00$contentPlaceHolder$hfldMarketNo': 'ALL',
+            'ctl00$contentPlaceHolder$txtProduct': form_value(
+                'ctl00$contentPlaceHolder$txtProduct',
+                '全部產品',
+            ),
+            'ctl00$contentPlaceHolder$hfldProductNo': 'ALL',
+            'ctl00$contentPlaceHolder$hfldProductType': 'A',
+            '__EVENTTARGET': '',
+            '__EVENTARGUMENT': '',
+            'ctl00$contentPlaceHolder$btnQuery': form_value(
+                'ctl00$contentPlaceHolder$btnQuery',
+                '查詢',
+            ),
+        })
+        # 不使用 ASP.NET AJAX partial response，要求完整 HTML
+        payload.pop('ctl00$ScriptManager_Master', None)
+        payload.pop('__ASYNCPOST', None)
+
+
+        # 2nd request: POST request
+        result_response = session.post(
+            url,
+            data=payload,       # 注意：不是 json=payload: 因為這是 application/x-www-form-urlencoded，不是 JSON API。
+            headers={
+                **headers,
+                'Origin': 'https://amis.afa.gov.tw',
+                'Referer': url,
+            },
+            timeout=(10, 60),
+        )
+        result_response.raise_for_status()
+        
+        self.LOGGER_EXTRA['request_url'] = result_response.request.url
+
+        rows = self._parse_amis_table(response=result_response, query_date=start_date, tc_type=tc_type,)
+
+        # Wrap JSON response the load() method expect
+        response = requests.Response()
+        response.status_code = 200
+        response.encoding = 'utf-8'
+        response._content = json.dumps(
+            rows,
+            ensure_ascii=False,
+        ).encode('utf-8')
+        response.url = result_response.url
+        response.request = result_response.request
+
+
+        return response
+
+    def  _parse_amis_table(self, response, query_date, tc_type):
+        # AJAX response 有時會被 requests 判斷為 ISO-8859-1
+        # 轉換為 utf-8
+        if (
+            not response.encoding
+            or response.encoding.lower() == 'iso-8859-1'
+        ):
+            response.encoding = 'utf-8'
+        response_text = response.text
+        # ASP.NET AJAX delta response
+        panel_marker = (
+            '|updatePanel|'
+            'ctl00_contentPlaceHolder_updatePanelMain|'
+        )
+        next_record_marker = '|0|hiddenField|__EVENTTARGET|'
+        print("進行AJAX定位")
+        # AJAX 定位
+        if panel_marker in response_text:
+            print("panel_marker 的 index: ", response_text.index(panel_marker))
+            panel_start = (
+                response_text.index(panel_marker)
+                + len(panel_marker)
+            )
+            print(panel_marker)
+            panel_end = response_text.find(
+                next_record_marker,
+                panel_start,
+            )
+
+            if panel_end == -1:
+                raise RuntimeError(
+                    'Cannot find the end of AMIS update panel'
+                )
+
+            html = response_text[panel_start:panel_end]
+        else:
+            # 相容未來可能回傳完整 HTML 的情況
+            html = response_text
+
+
+        # 解析 html
+        soup = BeautifulSoup(html, 'html.parser')
+
+
+        # 轉換成跟之前依樣的 date 情形
+        roc_date = date_transfer(
+            sep='.',
+            date=query_date,
+            roc_format=True,
+            zfill=True,
+        )
+
+        # Find dataset table
+        result_table = None
+        for table in soup.find_all('table'):
+            # Find every row by getting "tr"
+            first_row = table.find('tr')
+            if not first_row:
+                continue
+
+            # In row area, find all header by getting "td"
+            headers = [
+                cell.get_text(' ', strip=True)
+                for cell in first_row.find_all(
+                    ['td', 'th'],
+                    recursive=False,
+                )
+            ]
+
+            # Get key dataset table with headers "市場", "產品", "上價", "中價", "下價" etc.
+            if headers[:5] == ['市場', '產品', '上價', '中價', '下價',]:
+                result_table = table
+                break
+
+
+        if result_table is None:
+            page_text = soup.get_text(' ', strip=True)
+
+            if '查無資料' in page_text or '無交易資料' in page_text:
+                return []
+
+            raise RuntimeError(
+                'Cannot find AMIS transaction table'
+            )
+
+        def to_float(value):
+            value = (
+                value
+                .replace(',', '')
+                .replace('\xa0', '')
+                .strip()
+            )
+
+            if value in ('', '-', '--'):
+                return None
+
+            return float(value)
+
+        rows = []
+        # Get data from every row in key dataset table
+        for table_row in result_table.select('tr.main_main, tr.main_main_02'):
+            cells = table_row.find_all(
+                'td',
+                recursive=False,
+            )
+
+            # 正常資料固定九欄
+            if len(cells) != 9:
+                continue
+
+            market_text = cells[0].get_text(' ', strip=True)
+
+            # 排除「小計」列
+            if cells[0].get('colspan') or market_text == '小計':
+                continue
+
+            product_text = cells[1].get_text(' ', strip=True)
+
+            market_parts = market_text.split(maxsplit=1)
+            product_parts = product_text.split(maxsplit=1)
+
+            if len(market_parts) != 2 or len(product_parts) != 2:
+                self.LOGGER.warning(
+                    'Cannot parse AMIS row: market=%s, product=%s',
+                    market_text,
+                    product_text,
+                    extra=self.LOGGER_EXTRA,
+                )
+                continue
+
+            market_code, market_name = market_parts
+            product_code, product_name = product_parts
+
+            market_name = (
+                market_name
+                .replace('\u3000', '')
+                .strip()
+            )
+
+            avg_price = to_float(
+                cells[5].get_text(' ', strip=True)
+            )
+
+            
+            rows.append({
+                '上價': to_float(
+                    cells[2].get_text(' ', strip=True)
+                ),
+                '中價': to_float(
+                    cells[3].get_text(' ', strip=True)
+                ),
+                '下價': to_float(
+                    cells[4].get_text(' ', strip=True)
+                ),
+                '平均價': avg_price,
+                '交易量': to_float(
+                    cells[7].get_text(' ', strip=True)
+                ),
+                '交易日期': roc_date,
+                '作物代號': product_code.strip(),
+                '作物名稱': product_name.strip(),
+                '市場名稱': market_name.strip(),
+                '種類代碼': tc_type,
+            })
+
+        print("抓取資料數目: ", len(rows))
+
+        if not rows:
+            raise RuntimeError(
+                'AMIS table was found, but no detail rows were parsed'
+            )
+        self.LOGGER.info(
+            'Web Crawler: Parsed %s AMIS wholesale rows for %s',
+            len(rows),
+            roc_date,
+            extra=self.LOGGER_EXTRA,
+        )
+
+        return rows

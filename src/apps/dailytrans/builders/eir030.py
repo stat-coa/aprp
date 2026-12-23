@@ -6,6 +6,7 @@ import requests
 from bs4 import BeautifulSoup
 import pandas as pd
 
+from django.conf import settings
 from apps.dailytrans.models import DailyTran
 from apps.accounts.utils import mail_new_product_once_today
 from .abstract import AbstractApi
